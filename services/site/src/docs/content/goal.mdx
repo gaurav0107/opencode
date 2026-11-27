@@ -1,0 +1,59 @@
+---
+title: "Goals"
+description: "Keep an agent working across turns until an objective is met, with a reviewer that checks the evidence."
+---
+
+`/goal` gives a session an objective to work toward across turns. Each time the agent would stop, a reviewer checks
+the conversation against the objective. If it isn't met, the agent is told what's missing and keeps going.
+
+```text
+/goal Make the test suite in packages/api pass on Node 24
+```
+
+`/goal` is a built-in command, available in the TUI, the desktop and web apps, and through the API's command endpoint.
+Attached files, agents and skills go to the agent with the objective.
+
+## Controls
+
+| Command        | Behavior                                                                |
+| -------------- | ----------------------------------------------------------------------- |
+| `/goal <text>` | Set a new objective and start working on it. Replaces any earlier goal. |
+| `/goal pause`  | Stop after the current turn. The goal stays set.                        |
+| `/goal resume` | Continue a paused goal with a fresh round budget.                       |
+| `/goal clear`  | Remove the goal.                                                        |
+
+An objective can be up to 4,000 characters. A new session with no title is named after the objective.
+
+## Review
+
+The reviewer runs on the session's model each time the agent finishes a turn. It only trusts evidence it can see in
+the conversation, such as command output, test results and file contents. The agent saying it is done doesn't count, so
+the agent is told to verify its work and show the result.
+
+The reviewer answers with one of these verdicts:
+
+| Verdict    | Result                                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------ |
+| `done`     | The goal is marked achieved and the loop ends.                                             |
+| `continue` | The agent gets the reason and the next step, and starts another round.                     |
+| `blocked`  | The goal pauses with what the agent needs from you, or why it can't be done.               |
+| `paused`   | You asked to stop in your latest message, so the goal pauses.                              |
+| `wait`     | A background shell the goal needs is still running. The review runs again when it reports. |
+
+## When a goal pauses
+
+A goal pauses, and keeps its objective, when:
+
+- It reaches 50 rounds. `/goal resume` starts a new budget.
+- The reviewer gives the same reason, or the agent uses no tools, three rounds in a row.
+- You stop the session, or the session fails with an error.
+- Nothing runs for 30 minutes while the goal waits on background work.
+- The server restarts while the goal is active. Goals don't resume on their own after a restart.
+- The reviewer gives no usable verdict, or the conversation is too large for it even after compaction.
+
+The pause reason is shown with the goal. Fix what it names, then `/goal resume`.
+
+## Subagents and forks
+
+A goal belongs to one session. Subagent sessions and forks start without one. Work in a subagent counts as activity
+for its parent's goal, so a long-running subagent doesn't trip the 30-minute wait limit.
