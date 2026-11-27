@@ -13,7 +13,15 @@ export async function generate() {
   const legacy: { $defs: Record<string, JsonSchema> } = await Bun.file(
     new URL("./config-v1.json", import.meta.url),
   ).json()
-  const { root: current, definitions } = document(Config.Info)
+  const encoded = document(Config.Info)
+  const type = document(Schema.toType(Config.Info))
+  const current = describe(encoded.root, type.root, type.definitions)
+  const definitions = Object.fromEntries(
+    Object.entries(encoded.definitions).map(([key, schema]) => [
+      key,
+      describe(schema, type.definitions[key], type.definitions),
+    ]),
+  )
   const { Config: previous, ...legacyDefinitions } = legacy.$defs
   const shared = Object.keys(legacyDefinitions).filter((key) => key in definitions)
   if (shared.length) throw new Error(`V1 and V2 schema definitions share names: ${shared.join(", ")}`)
@@ -22,7 +30,7 @@ export async function generate() {
     $schema: "https://json-schema.org/draft/2020-12/schema",
     $id: "https://opencode.ai/config.json",
     type: "object",
-    properties: merge(describe(current.properties ?? {}), previous.properties ?? {}),
+    properties: merge(current.properties ?? {}, previous.properties ?? {}),
     additionalProperties: false,
     $defs: { ...legacyDefinitions, ...definitions },
     allowComments: true,
@@ -30,16 +38,77 @@ export async function generate() {
   }
 }
 
-// Optional fields annotate their decoded side, which the encoded JSON Schema omits, so copy top-level descriptions
-// from the type-side document.
-function describe(properties: Readonly<Record<string, JsonSchema>>) {
-  const type = document(Schema.toType(Config.Info)).root
-  return Object.fromEntries(
-    Object.entries(properties).map(([key, schema]) => [
-      key,
-      { ...schema, description: type.properties?.[key]?.description ?? schema.description },
-    ]),
-  )
+// Optional fields annotate their decoded side, which the encoded JSON Schema omits, so copy descriptions from the
+// type-side document at every level, including nested objects, unions, arrays, records and definitions.
+function describe(
+  schema: JsonSchema,
+  type: JsonSchema | undefined,
+  definitions: Readonly<Record<string, JsonSchema>>,
+): JsonSchema {
+  const source = resolve(type, definitions)
+  if (!source) return schema
+  const anyOf = Array.isArray(schema.anyOf)
+    ? (schema.anyOf as JsonSchema[]).map((option) =>
+        describe(option, counterpart(option, source, definitions), definitions),
+      )
+    : undefined
+  const items = isSchema(schema.items)
+    ? describe(schema.items, branch(source, "items", definitions), definitions)
+    : undefined
+  const additional = isSchema(schema.additionalProperties)
+    ? describe(schema.additionalProperties, branch(source, "additionalProperties", definitions), definitions)
+    : undefined
+  return {
+    ...schema,
+    ...(schema.properties && {
+      properties: Object.fromEntries(
+        Object.entries(schema.properties).map(([key, value]) => {
+          const match = properties(source, definitions)?.[key]
+          const described = describe(value, match, definitions)
+          return [key, { ...described, description: match?.description ?? described.description }]
+        }),
+      ),
+    }),
+    ...(anyOf && { anyOf }),
+    ...(items && { items }),
+    ...(additional && { additionalProperties: additional }),
+  }
+}
+
+function resolve(schema: JsonSchema | undefined, definitions: Readonly<Record<string, JsonSchema>>) {
+  if (typeof schema?.$ref !== "string") return schema
+  return definitions[schema.$ref.replace("#/$defs/", "")]
+}
+
+// A type-side field may wrap its encoded shape in a union (optional adds null), so look through it.
+function options(schema: JsonSchema, definitions: Readonly<Record<string, JsonSchema>>) {
+  return [schema, ...(Array.isArray(schema.anyOf) ? (schema.anyOf as JsonSchema[]) : [])]
+    .map((option) => resolve(option, definitions))
+    .filter((option) => option !== undefined)
+}
+
+function properties(schema: JsonSchema, definitions: Readonly<Record<string, JsonSchema>>) {
+  return options(schema, definitions).find((option) => option.properties)?.properties
+}
+
+function branch(
+  schema: JsonSchema,
+  key: "items" | "additionalProperties",
+  definitions: Readonly<Record<string, JsonSchema>>,
+) {
+  const found = options(schema, definitions).find((option) => isSchema(option[key]))?.[key]
+  return isSchema(found) ? found : undefined
+}
+
+function counterpart(option: JsonSchema, schema: JsonSchema, definitions: Readonly<Record<string, JsonSchema>>) {
+  const candidates = options(schema, definitions)
+  if (option.properties) return candidates.find((candidate) => candidate.properties)
+  if (option.items) return candidates.find((candidate) => candidate.items)
+  return candidates.find((candidate) => candidate.type === option.type && candidate.type !== undefined)
+}
+
+function isSchema(value: unknown): value is JsonSchema {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 // Classes generate a root reference to their definition; plain structs generate the object inline.
